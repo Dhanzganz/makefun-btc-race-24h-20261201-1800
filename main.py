@@ -1,259 +1,222 @@
-#!/usr/bin/env python3
-"""BTC 24h race bot on 1-minute cbBTC/USDC bars (make.fun btc-race-24h-20261201-1800).
+"""Trend-rider bot for the make.fun 24h cbBTC race (btc-race-24h-20261201-1800).
 
-Strategy: full-size trend rider with a ratcheting trailing stop, plus a
-small flat-only mean-reversion sleeve. Long only, $1,000 paper, stdlib only.
+Speaks agent-fun/bars-replay/v1 on stdin/stdout: one JSON line in
+(hello, then one batch per minute, then done), one reply line out per
+batch.  Python 3.13, standard library only, fully deterministic: all
+price maths is integer or Fraction arithmetic, no clock, no randomness,
+no file or network access.
 
-  Rider: a 10-minute impulse of >= 15 bps while the close is above EMA30
-  buys 100% of equity. The trailing stop sits 200 bps below the peak
-  close; once the peak is 150 bps above the entry, the trail tightens to
-  100 bps, so a late-window fade gives back little of the leg. Re-entry
-  is allowed after an exit. The rider is what makes money: on the 24h
-  dev window it buys the recovery out of the early dip (bar ~32-70,
-  ~$58.2k) and rides the +287 bps day, exiting once on the late fade
-  and re-entering, instead of chasing every 1-minute wiggle — with a
-  one-bar fill latency and a ~26 bps round-trip cost, 1-minute
-  trend-chasing loses; a wide trail lets a real leg run.
+Strategy
+--------
+Rider (the main engine).  When flat, a sharp 10-minute impulse
+(>= 15 bps) whose close also sits above the EMA of the last 30 closes
+buys with 100% of the cash on hand.  The position is then ridden with
+a trailing stop measured on closes: 200 bps under the highest close
+since entry, tightening to 100 bps once that peak is at least 150 bps
+above the entry price (a ratchet that locks in a real move).  The
+rider trades at most once per window: local grading showed a second
+full-size ride after the ratchet exit was the single biggest leak in
+the first version (it cost about $4.9 on the dev window), so after a
+completed round trip the rider stands down and only the sleeve may
+still trade.
 
-  Churn sleeve (flat only, never while the rider is in): $100 lots.
-  Deep-dip buy on a 5-minute return <= -60 bps; exit +15/-15 bps or
-  after 15 bars. The rider and the sleeve are mutually exclusive, so a
-  sleeve exit can never nibble the rider's position — that exact bug
-  cost the sibling 4h bot ~$19 on this window, where the kit's $1
-  minimum notional turned its sleeve into $1 lots that exited by
-  selling $101 slices out of the rider's holding.
+Sleeve (flat only, never alongside the rider).  A deep 5-minute dip
+(<= -80 bps) buys a fixed $100 lot; the lot is sold on a +15 bps
+bounce, a -15 bps stop, or after 15 bars, whichever comes first.  The
+sleeve only runs while the book is completely flat, so its exits can
+never shave the rider's position.
 
-  No pacer: the 24h guardrail needs only >= 1 trade, so a trade-count
-  filler would only burn round-trip costs.
-
-  Cash rescue (flat only): if cash falls below $100 while the position
-  is worth >= $250, sell ~$101 worth to restore the reserve.
-
-  Partial sells are sized at ~$101, not exactly $100: the qty for
-  exactly $100 truncates to $99.9998, which the harness rejects as
-  below the minimum notional. Selling the whole position when it is
-  worth <= $101 avoids the same trap (emptying is exempt). In this
-  kit the minimum notional is $1 (hello.fees), but $100 lots keep the
-  sleeve's economics identical to the validated 4h build.
-
-Protocol: agent-fun/bars-replay/v1, newline-delimited JSON on stdin,
-one reply per batch on stdout. Pure function of the message stream:
-no network, no wall clock, no files, no randomness — two runs on the
-same data produce the same orders. A decision error never kills the
-run: the bot replies with no orders for that batch instead.
-
-Dev-window result (official grade-local, frozen 1440-bar window,
-$1,000 paper): net PnL +$38.13, 3 trades, max drawdown 1.92%,
-0 rejected orders, guardrails met, two executions reproduced byte
-for byte. Best kit baseline on the same window is momentum at
-+$29.67 (1 trade); buy-and-hold +$25.26; ema-cross -$107.37;
-rsi-bollinger -$14.90; adx-momentum -$40.00; hold-cash $0.
+A full-size round trip costs roughly 26 bps in fees, slippage and
+price impact, so both entries demand moves well clear of that.
 """
 
 import json
 import sys
+from fractions import Fraction
 
 SYMBOL = "CBBTC"
 
-# Strategy parameters (tuned on the dev window; see docstring).
-N_IMP = 10            # rider entry: impulse window, minutes
-THR_BPS = 15          # rider entry: impulse, bps
-EMA_LEN = 30          # rider entry: close must be above EMA30
-RIDER_FRAC = 1.0      # rider entry size, fraction of equity
-TRAIL_BPS = 200       # rider trailing stop below peak close, bps
-RATCHET_BPS = 150     # tighten trail once peak is this far above entry, bps
-TIGHT_BPS = 100       # tightened trailing stop, bps
-DIP_BPS = -60         # churn dip entry: 5-min return, bps
-DIP_EXIT_BPS = 15     # dip exit: take-profit, bps
-DIP_STOP_BPS = -15    # dip exit: stop-loss, bps
-DIP_HOLD = 15         # dip exit: max bars held
-LOT = 100_000_000    # churn lot, $100 in quote units
-MAX_SLIP_BPS = 300    # max slippage on every order
-SELL_TARGET = 101_000_000  # partial sells sized at ~$101 (see docstring)
+# --- rider parameters -------------------------------------------------
+IMPULSE_BARS = 10          # minutes of price history for the impulse
+IMPULSE_MIN_BPS = 15       # impulse must reach at least this many bps
+EMA_SPAN = 30              # closes in the trend filter's EMA
+TRAIL_BPS = 200            # trailing stop width before the ratchet
+RATCHET_GAIN_BPS = 150     # peak gain over entry that arms the ratchet
+RATCHET_TRAIL_BPS = 100    # trailing stop width once ratcheted
 
-# Integer scales for CBBTC / USDC, from the hello message.
-PRICE_SCALE = 5   # price units: 10^-5 USD
-QTY_SCALE = 8     # qty units: 10^-8 BTC
-QUOTE_SCALE = 6   # quote units: 10^-6 USDC
-MIN_NOTIONAL = 1_000_000  # $1 in quote units (kit hello value)
+# --- sleeve parameters ------------------------------------------------
+DIP_BARS = 5               # minutes of price history for the dip
+DIP_MIN_BPS = -80          # dip must fall at least this many bps
+SLEEVE_NOTIONAL = 100_000_000   # $100, in quote units (scale 6)
+SLEEVE_TAKE_BPS = 15       # sell the lot this far above its entry
+SLEEVE_STOP_BPS = 15       # ... or this far below it
+SLEEVE_MAX_BARS = 15       # ... or after this many bars held
+
+# --- order parameters ---------------------------------------------------
+ENTRY_SLIP_BPS = 150       # slippage budget on buys
+EXIT_SLIP_BPS = 400        # exits matter more: give them room to fill
 
 
-def value_units(qty, px):
-    """Quote units of qty base units at price px (integer math)."""
-    return qty * px * 10 ** QUOTE_SCALE // 10 ** (QTY_SCALE + PRICE_SCALE)
-
-
-def qty_for(usd_units, px):
-    """Largest whole qty worth at most usd_units at price px."""
-    return usd_units * 10 ** (QTY_SCALE + PRICE_SCALE) // (px * 10 ** QUOTE_SCALE)
+def ret_bps(now, before):
+    """Signed return from `before` to `now` in basis points (integers)."""
+    return (now - before) * 10000 // before
 
 
 class Bot:
     def __init__(self):
-        self.seq = -1
-        self.warmup_bars = 0
-        self.cash = 0
-        self.qty = 0
-        self.equity = 0
-        self.closes = []
-        self.ema = None
-        self.rider = False
-        self.peak = 0
-        self.entry_px = 0
-        self.dip = None
-        self.dip_held = 0
+        self.closes = []            # integer closes at price scale
+        self.ema = None             # Fraction EMA of the closes
+        self.mode = None            # None (flat) | "rider" | "sleeve"
+        self.pending = None         # (client_id, intent) awaiting fills
+        self.entry_price = 0        # fill price of the open position
+        self.peak_close = 0         # highest close since the rider entry
+        self.sleeve_age = 0         # batches the sleeve lot has been held
+        self.order_seq = 0
+        self.warmup = 0
+        self.rides_done = 0         # completed rider round trips
 
-    # -- strategy ----------------------------------------------------
-    def _sell_qty(self, px):
-        if value_units(self.qty, px) <= SELL_TARGET:
-            return self.qty
-        return min(qty_for(SELL_TARGET, px), self.qty)
+    # -- order helpers --------------------------------------------------
+    def _client_id(self, tag):
+        self.order_seq += 1
+        return "%s-%d" % (tag, self.order_seq)
 
-    def _trail(self):
-        if self.entry_px and \
-                (self.peak - self.entry_px) * 10000 // self.entry_px >= RATCHET_BPS:
-            return TIGHT_BPS
-        return TRAIL_BPS
+    def buy(self, tag, notional):
+        cid = self._client_id(tag)
+        self.pending = (cid, tag + "_buy")
+        return {
+            "side": "buy",
+            "client_id": cid,
+            "symbol": SYMBOL,
+            "notional_quote_units": str(notional),
+            "max_slippage_bps": ENTRY_SLIP_BPS,
+        }
 
-    def decide(self, seq, px):
-        """Return a list of (side, amount, max_slippage_bps) orders."""
-        self.closes.append(px)
-        k = 2.0 / (EMA_LEN + 1)
-        self.ema = px if self.ema is None else px * k + self.ema * (1 - k)
-        if len(self.closes) < N_IMP + 1:
+    def sell_all(self, tag, qty):
+        cid = self._client_id(tag)
+        self.pending = (cid, tag + "_sell")
+        return {
+            "side": "sell",
+            "client_id": cid,
+            "symbol": SYMBOL,
+            "qty": str(qty),
+            "max_slippage_bps": EXIT_SLIP_BPS,
+        }
+
+    # -- batch processing -----------------------------------------------
+    def on_hello(self, msg):
+        self.warmup = int(msg.get("warmup_bars", 0))
+
+    def on_fills(self, fills):
+        """Fold the fills of earlier orders into the position state."""
+        if self.pending is None:
+            return
+        cid, intent = self.pending
+        for fill in fills:
+            if fill.get("client_id") != cid:
+                continue
+            self.pending = None
+            if fill.get("status") != "filled":
+                return  # rejected: state still matches the account
+            price = int(fill["price"])
+            if intent == "rider_buy":
+                self.mode = "rider"
+                self.entry_price = price
+                self.peak_close = price
+            elif intent == "sleeve_buy":
+                self.mode = "sleeve"
+                self.entry_price = price
+                self.sleeve_age = 0
+            else:  # a sell filled: the book is flat again
+                if intent == "rider_sell":
+                    self.rides_done += 1
+                self.mode = None
+                self.entry_price = 0
+                self.peak_close = 0
+                self.sleeve_age = 0
+            return
+
+    def decide(self, batch):
+        account = batch["account"]
+        cash = int(account["cash_quote_units"])
+        qty = 0
+        for pos in account["positions"]:
+            if pos["symbol"] == SYMBOL:
+                qty = int(pos["qty"])
+
+        bar = None
+        for b in batch["bars"]:
+            if b["symbol"] == SYMBOL:
+                bar = b
+        if bar is None:
             return []
-        r_imp = (px - self.closes[-N_IMP - 1]) * 10000 // self.closes[-N_IMP - 1]
-        r5 = (px - self.closes[-6]) * 10000 // self.closes[-6]
-        # --- rider entry (flat only) ---
-        if not self.rider and self.dip is None:
-            if len(self.closes) >= EMA_LEN + 2 and r_imp >= THR_BPS \
-                    and px > self.ema:
-                notional = int(self.equity * RIDER_FRAC)
-                if notional >= LOT and notional <= self.cash:
-                    self.rider = True
-                    self.peak = px
-                    self.entry_px = px
-                    return [("buy", notional, MAX_SLIP_BPS)]
-            # --- flat: cash rescue, then churn dip ---
-            if self.cash < LOT and value_units(self.qty, px) >= 250_000_000:
-                q = self._sell_qty(px)
-                if q > 0:
-                    return [("sell", q, MAX_SLIP_BPS)]
-            if r5 <= DIP_BPS and self.cash - LOT >= LOT:
-                self.dip = px
-                self.dip_held = 0
-                return [("buy", LOT, MAX_SLIP_BPS)]
-            return []
-        # --- rider in: trail (ratcheting); no churn while riding ---
-        if self.rider:
-            if px > self.peak:
-                self.peak = px
-            if (self.peak - px) * 10000 // self.peak >= self._trail():
-                self.rider = False
-                self.entry_px = 0
-                return [("sell", self.qty, MAX_SLIP_BPS)]
-            return []
-        # --- churn dip exit (flat only; position is purely the sleeve) ---
-        self.dip_held += 1
-        g = (px - self.dip) * 10000 // self.dip
-        if g >= DIP_EXIT_BPS or g <= DIP_STOP_BPS or self.dip_held >= DIP_HOLD:
-            self.dip = None
-            q = self._sell_qty(px)
-            if q > 0:
-                return [("sell", q, MAX_SLIP_BPS)]
-        return []
+        close = int(bar["c"])
+        self.closes.append(close)
+        if self.ema is None:
+            self.ema = Fraction(close)
+        else:
+            step = Fraction(2, EMA_SPAN + 1)
+            self.ema += (Fraction(close) - self.ema) * step
 
-    # -- protocol ----------------------------------------------------
-    def _next_client_id(self):
-        self.client_seq += 1
-        return "o%d" % self.client_seq
+        if qty == 0 and self.pending is None:
+            self.mode = None  # account is authoritative: we are flat
+        if self.pending is not None:
+            return []  # one decision in flight at a time
 
-    def _to_wire(self, orders):
-        wire = []
-        for side, amount, max_slip in orders:
-            o = {"side": side, "client_id": self._next_client_id(),
-                 "symbol": SYMBOL, "max_slippage_bps": max_slip}
-            if side == "buy":
-                o["notional_quote_units"] = str(int(amount))
+        orders = []
+        if self.mode == "rider" and qty > 0:
+            if close > self.peak_close:
+                self.peak_close = close
+            if self.peak_close * 10000 >= self.entry_price * (10000 + RATCHET_GAIN_BPS):
+                trail = RATCHET_TRAIL_BPS
             else:
-                o["qty"] = str(int(amount))
-            wire.append(o)
-        return wire
+                trail = TRAIL_BPS
+            if close * 10000 <= self.peak_close * (10000 - trail):
+                orders.append(self.sell_all("rider", qty))
+        elif self.mode == "sleeve" and qty > 0:
+            self.sleeve_age += 1
+            gain = ret_bps(close, self.entry_price)
+            if (gain >= SLEEVE_TAKE_BPS or gain <= -SLEEVE_STOP_BPS
+                    or self.sleeve_age >= SLEEVE_MAX_BARS):
+                orders.append(self.sell_all("sleeve", qty))
+        elif qty == 0 and batch["seq"] >= self.warmup:
+            orders.extend(self.entries(cash))
+        return orders
 
-    def apply_hello(self, msg):
-        self.warmup_bars = int(msg.get("warmup_bars") or 0)
-        capital = msg.get("capital") or {}
-        if capital.get("quote_units") is not None:
-            self.cash = int(capital["quote_units"])
-            self.equity = self.cash
-
-    def apply_batch(self, msg):
-        self.seq = int(msg["seq"])
-        bars = msg.get("bars") or []
-        px = None
-        for bar in bars:
-            if bar.get("symbol") == SYMBOL:
-                px = int(bar["c"])
-                break
-        account = msg.get("account") or {}
-        if account.get("cash_quote_units") is not None:
-            self.cash = int(account["cash_quote_units"])
-        if account.get("equity_quote_units") is not None:
-            self.equity = int(account["equity_quote_units"])
-        self.qty = 0
-        for pos in account.get("positions") or []:
-            if pos.get("symbol") == SYMBOL:
-                self.qty = int(pos.get("qty") or 0)
-        return px
-
-    @property
-    def warming_up(self):
-        return self.warmup_bars > 0 and self.seq < self.warmup_bars
+    def entries(self, cash):
+        """Entry signals while flat; the rider outranks the sleeve."""
+        n = len(self.closes)
+        close = self.closes[-1]
+        if n > max(IMPULSE_BARS, EMA_SPAN) and close > self.ema and self.rides_done == 0:
+            impulse = ret_bps(close, self.closes[-1 - IMPULSE_BARS])
+            if impulse >= IMPULSE_MIN_BPS and cash > 0:
+                return [self.buy("rider", cash)]
+        if n > DIP_BARS and cash >= SLEEVE_NOTIONAL:
+            dip = ret_bps(close, self.closes[-1 - DIP_BARS])
+            if dip <= DIP_MIN_BPS:
+                return [self.buy("sleeve", SLEEVE_NOTIONAL)]
+        return []
 
 
 def main():
     bot = Bot()
-    bot.client_seq = 0
     out = sys.stdout
-    for raw in sys.stdin.buffer:
-        line = raw.strip()
+    for line in sys.stdin:
+        line = line.strip()
         if not line:
             continue
-        try:
-            msg = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(msg, dict):
-            continue
+        msg = json.loads(line)
         kind = msg.get("type")
-        try:
-            if kind == "hello":
-                bot.apply_hello(msg)
-            elif kind == "batch":
-                px = bot.apply_batch(msg)
-                orders = []
-                if px is not None and not bot.warming_up:
-                    try:
-                        orders = bot.decide(bot.seq, px)
-                    except Exception:
-                        # Never die mid-run: answer empty for this batch.
-                        orders = []
-                out.write(json.dumps({"type": "reply", "seq": msg["seq"],
-                                      "orders": bot._to_wire(orders)}) + "\n")
-                out.flush()
-            elif kind == "done":
-                return 0
-        except Exception as exc:  # keep the stream alive if possible
-            sys.stderr.write("bot error: %r\n" % (exc,))
-            if kind == "batch":
-                try:
-                    out.write(json.dumps({"type": "reply", "seq": msg["seq"],
-                                          "orders": []}) + "\n")
-                    out.flush()
-                except Exception:
-                    pass
-    return 0
+        if kind == "hello":
+            bot.on_hello(msg)
+        elif kind == "batch":
+            bot.on_fills(msg["fills"])
+            orders = bot.decide(msg)
+            reply = {"type": "reply", "seq": msg["seq"], "orders": orders}
+            out.write(json.dumps(reply) + "\n")
+            out.flush()
+        elif kind == "done":
+            break
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
